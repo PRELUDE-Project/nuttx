@@ -2081,6 +2081,12 @@ static void stm32_endtransfer(struct stm32_dev_s *priv,
     {
       sdmmc_putreg32(priv, STM32_SDMMC_CMD_CMDSTOP,
                      STM32_SDMMC_CMD_OFFSET);
+#ifndef CONFIG_STM32H7_SDMMC_IDMA
+      if (priv->receivecnt != 0)
+        {
+          stm32_datadisable(priv);
+        }
+#endif
     }
   else
     {
@@ -3305,9 +3311,18 @@ static int stm32_cancel(struct sdio_dev_s *dev)
   sdmmc_putreg32(priv, STM32_SDMMC_CMD_CMDSTOP,
                  STM32_SDMMC_CMD_OFFSET);
 
-  /* If this was a IDMA transfer, make sure that IDMA is stopped */
+  /* Stop the data path before releasing an active PIO receive. */
 
-  sdmmc_putreg32(priv, 0, STM32_SDMMC_IDMACTRLR_OFFSET);
+#ifndef CONFIG_STM32H7_SDMMC_IDMA
+  if (priv->receivecnt != 0)
+    {
+      stm32_datadisable(priv);
+    }
+  else
+#endif
+    {
+      sdmmc_putreg32(priv, 0, STM32_SDMMC_IDMACTRLR_OFFSET);
+    }
 
   /* Clearing pending interrupt status on all transfer- and event- related
    * interrupts
@@ -3423,7 +3438,14 @@ static int stm32_waitresponse(struct sdio_dev_s *dev, uint32_t cmd)
       return response_result;
     }
 #endif
-  sdmmc_putreg32(priv, events, STM32_SDMMC_ICR_OFFSET);
+  /* Response readers validate and clear terminal flags.  Clearing them
+   * here would make a failed response indistinguishable from a valid one.
+   */
+
+  if ((cmd & MMCSD_RESPONSE_MASK) == MMCSD_NO_RESPONSE)
+    {
+      sdmmc_putreg32(priv, events, STM32_SDMMC_ICR_OFFSET);
+    }
 #ifdef CONFIG_SD_SCR_CONTAINMENT_REVIEW
   leave_critical_section(scrflags);
 #endif
@@ -3979,6 +4001,18 @@ static sdio_eventset_t stm32_eventwait(struct sdio_dev_s *dev)
   /* Disable event-related interrupts */
 
 errout_with_waitints:
+#ifndef CONFIG_STM32H7_SDMMC_IDMA
+  /* A wait failure can return without a transfer IRQ. Retire the PIO
+   * receive before the caller can release its buffer.
+   */
+
+  if ((wkupevent & (SDIOWAIT_TIMEOUT | SDIOWAIT_ERROR)) != 0 &&
+      priv->receivecnt != 0 && priv->xfrmask != 0)
+    {
+      stm32_cancel(dev);
+    }
+#endif
+
   stm32_configwaitints(priv, 0, 0, 0);
 
   leave_critical_section(flags);
